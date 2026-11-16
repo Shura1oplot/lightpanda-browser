@@ -11,3 +11,4 @@ lightpanda.id
 src/snapshot.bin
 src/snapshot-*.bin
 /build
+result

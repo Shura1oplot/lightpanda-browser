@@ -73,7 +73,7 @@ fn getHighEntropyValues(_: *const NavigatorUAData, hints: []const []const u8, ex
         .uaFullVersion = Config.HttpHeaders.chrome_full_version,
         .fullVersionList = fullVersionList(),
         .wow64 = false,
-        .formFactor = [_][]const u8{"Desktop"},
+        .formFactors = [_][]const u8{"Desktop"},
     });
 }
 

@@ -24,6 +24,7 @@ const Frame = @import("../Frame.zig");
 const Factory = @import("../Factory.zig");
 
 const Node = @import("Node.zig");
+const Element = @import("Element.zig");
 pub const Text = @import("cdata/Text.zig");
 pub const Comment = @import("cdata/Comment.zig");
 pub const CDATASection = @import("cdata/CDATASection.zig");
@@ -354,10 +355,13 @@ pub fn isEqualNode(self: *const CData, other: *const CData) bool {
     return self._data.eql(other._data);
 }
 
-/// Text data can flip `:empty` but never a live collection, so only the style
-/// stamp moves.
 fn dataChanged(self: *CData, old: String, frame: *Frame) void {
-    frame.styleChanged();
+    Frame.change.textChanged(self, old, frame);
+    if (self.asNode()._parent) |parent| {
+        if (parent.is(Element.Html.Style)) |style| {
+            style.childrenChanged(frame);
+        }
+    }
     Frame.observers.notifyCharacterDataChange(frame, self.asNode(), old);
 }
 
@@ -392,7 +396,7 @@ fn deleteData(self: *CData, offset: usize, count: usize, frame: *Frame) !void {
     self.dataChanged(old_data, frame);
 }
 
-fn insertData(self: *CData, offset: usize, data: []const u8, frame: *Frame) !void {
+pub fn insertData(self: *CData, offset: usize, data: []const u8, frame: *Frame) !void {
     const byte_offset = try utf16OffsetToUtf8(self._data.str(), offset);
 
     // Update live ranges per DOM spec replaceData steps (insertData = replaceData with count=0)

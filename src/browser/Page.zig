@@ -27,8 +27,10 @@ const Factory = @import("Factory.zig");
 const Viewport = @import("Viewport.zig");
 const EventManagerBase = @import("EventManagerBase.zig");
 const PageStatus = @import("PageStatus.zig");
+const properties = @import("css/properties.zig");
 
 const Blob = @import("webapi/Blob.zig");
+const FileList = @import("webapi/FileList.zig");
 const Node = @import("webapi/Node.zig");
 const Element = @import("webapi/Element.zig");
 const EventTarget = @import("webapi/EventTarget.zig");
@@ -73,7 +75,7 @@ session: *Session,
 dom_version: usize = 0,
 
 // Superset of dom_version that also moves for non-tree state (see
-// Frame.styleChanged); validates the StyleManager memo.
+// frame/change.zig); validates the StyleManager memo.
 style_version: usize = 0,
 
 // Monotonic creation counter for BroadcastChannels in this Page. A postMessage
@@ -83,6 +85,9 @@ broadcast_sequence: u64 = 0,
 
 // Health signals for this Page
 status: PageStatus = .{},
+
+// Tracked work still pending (--wait-until settled)
+settle: js.Attribution.Settle = .{},
 
 // Entered (logScope) around any work done on this Page's behalf.
 log_context: log.PageContext,
@@ -115,6 +120,9 @@ attribute_lookup: Element.Attribute.List.Lookup = .empty,
 // This is both a memory optimization (deduping attribute names) and a performance
 // optimization (since we can compare strings by just their pointer)
 attribute_names: std.StringHashMapUnmanaged(void) = .empty,
+
+// The custom property names (`--name`) declared on this Page.
+css_custom_names: properties.CustomNames = .{},
 
 // Same as attribute_lookup, but instead of individual attributes, this is for
 // the return of elements.attributes.
@@ -156,6 +164,8 @@ origins: std.StringHashMapUnmanaged(*js.Origin) = .empty,
 
 // Blob URL store for URL.createObjectURL.
 blob_urls: Blob.UrlMap = .empty,
+
+_file_lists: std.ArrayList(*FileList) = .empty,
 
 // Identity tracking for the main world. All main-world contexts in this Page
 // share this, ensuring object identity works across same-origin frames.
@@ -207,6 +217,10 @@ input_touch: @import("frame/user_input.zig").TouchInput = .{},
 // Per-gesture button state for the synthetic mouse pointer; see
 // user_input.PointerButtons.
 input_pointer: @import("frame/user_input.zig").PointerButtons = .{},
+
+// A drag from outside the page a CDP client is driving; see
+// user_input.DragInput.
+input_drag: @import("frame/user_input.zig").DragInput = .{},
 
 // Popup Frames opened by window.open. They are top-level browsing contexts
 // (parent == null, no iframe element) but share this Page's factory, arena,
@@ -356,6 +370,13 @@ pub fn deinit(self: *Page) void {
         self.blob_urls = .empty;
     }
 
+    for (self._file_lists.items) |file_list| {
+        for (file_list._files) |file| {
+            file._proto.releaseRef(self);
+        }
+    }
+    self._file_lists = .empty;
+
     const session = self.session;
     lp.metrics.js_heap_size_bytes.observe(session.browser.env.isolate.getHeapStatistics().total_physical_size);
     session.browser.reportJsHeap();
@@ -439,6 +460,10 @@ pub fn createBlobUrl(self: *Page, blob: *Blob, origin: ?[]const u8, creator_fram
     try self.blob_urls.put(self.arena, url, .{ .blob = blob, .creator = creator_frame_id });
     blob.acquireRef();
     return url;
+}
+
+pub fn trackFileList(self: *Page, file_list: *FileList) !void {
+    try self._file_lists.append(self.arena, file_list);
 }
 
 pub fn revokeBlobUrl(self: *Page, url: []const u8) void {

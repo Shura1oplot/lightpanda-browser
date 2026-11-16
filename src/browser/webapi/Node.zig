@@ -370,8 +370,6 @@ pub fn appendChild(self: *Node, child: *Node, frame: *Frame) !*Node {
         return child;
     }
 
-    frame.domChanged();
-
     const previous_root = child.getRootNode(.{});
 
     // Check if we're adopting the node to a different document
@@ -567,7 +565,7 @@ pub fn isDefaultNamespace(self: *Node, namespace_arg: ?[]const u8, frame: *Frame
     return false;
 }
 
-pub fn isEqualNode(self: *Node, other: *Node) bool {
+pub fn isEqualNode(self: *Node, other: *Node, frame: *Frame) bool {
     if (self == other) {
         return true;
     }
@@ -577,17 +575,16 @@ pub fn isEqualNode(self: *Node, other: *Node) bool {
         return false;
     }
 
-    // TODO: Compare `localName` and prefix.
     return switch (self._type) {
-        .element => self.as(Element).isEqualNode(other.as(Element)),
+        .element => self.as(Element).isEqualNode(other.as(Element), frame),
         .attribute => self.as(Element.Attribute).isEqualNode(other.as(Element.Attribute)),
         .cdata => self.as(CData).isEqualNode(other.as(CData)),
         .document_type => self.as(DocumentType).isEqualNode(other.as(DocumentType)),
-        .document_fragment, .document => self.isEqualChildren(other),
+        .document_fragment, .document => self.isEqualChildren(other, frame),
     };
 }
 
-pub fn isEqualChildren(a: *Node, b: *Node) bool {
+pub fn isEqualChildren(a: *Node, b: *Node, frame: *Frame) bool {
     var a_count: usize = 0;
     var a_iter = a.childrenIterator();
 
@@ -597,7 +594,7 @@ pub fn isEqualChildren(a: *Node, b: *Node) bool {
     while (a_iter.next()) |a_node| : (a_count += 1) {
         const b_node = b_iter.next() orelse return false;
         b_count += 1;
-        if (a_node.isEqualNode(b_node)) {
+        if (a_node.isEqualNode(b_node, frame)) {
             continue;
         }
 
@@ -757,7 +754,6 @@ pub fn removeChild(self: *Node, child: *Node, frame: *Frame) !*Node {
     var it = self.childrenIterator();
     while (it.next()) |n| {
         if (n == child) {
-            frame.domChanged();
             frame.removeNode(self, child, .{ .reconnect_to = null });
             return child;
         }
@@ -779,8 +775,6 @@ fn insertBeforeInner(self: *Node, new_node: *Node, ref_node_: ?*Node, frame: *Fr
 
     // special case: if nodes are the same, ignore the change.
     if (new_node == ref_node_) {
-        frame.domChanged();
-
         if (Frame.observers.hasMutationObservers(frame)) {
             const parent = new_node._parent.?;
             const previous_sibling = new_node.previousSibling();
@@ -804,7 +798,6 @@ fn insertBeforeInner(self: *Node, new_node: *Node, ref_node_: ?*Node, frame: *Fr
     const parent_owner = self.ownerDocument(frame) orelse self.as(Document);
     const adopting_to_new_document = child_owner != null and child_owner.? != parent_owner;
 
-    frame.domChanged();
     if (new_node._parent) |parent| {
         frame.removeNode(parent, new_node, .{
             .reconnect_to = if (adopting_to_new_document) null else self,
@@ -832,7 +825,6 @@ fn insertBeforeInner(self: *Node, new_node: *Node, ref_node_: ?*Node, frame: *Fr
 pub fn replaceChild(self: *Node, new_child: *Node, old_child: *Node, frame: *Frame) !*Node {
     try ensurePreInsertValidity(self, new_child, old_child, .replace);
 
-    frame.domChanged();
     const notify = Frame.observers.hasMutationObservers(frame);
 
     if (new_child == old_child) {
@@ -995,8 +987,6 @@ pub fn moveBefore(self: *Node, node_val: js.Value, child_val: js.Value, frame: *
             ref = node.nextSibling();
         }
     }
-
-    frame.domChanged();
 
     // self and node share a *composed* root, so the connectedness won't
     // change — but the move can still cross tree scopes (document <->
@@ -1167,6 +1157,7 @@ const CloneError = error{
     JsException,
     ExecutionTerminated,
     QuotaExceeded,
+    InvalidStringLength,
 };
 pub fn cloneNode(self: *Node, deep_: ?bool, frame: *Frame) CloneError!*Node {
     return self.cloneNodeInto(deep_ orelse false, self.getDocument(frame), frame);
@@ -1570,7 +1561,6 @@ fn replaceAll(self: *Node, node_: ?*Node, frame: *Frame) !void {
         try ensurePreInsertValidity(self, node, null, .insert);
     }
 
-    frame.domChanged();
     const notify = Frame.observers.hasMutationObservers(frame);
 
     var added: std.ArrayList(*Node) = .empty;
@@ -1638,16 +1628,16 @@ fn removeAllChildrenCollecting(self: *Node, notify: bool, frame: *Frame) !std.Ar
 
 /// Shared implementation in Element and DocumentFragment
 pub fn setHTML(self: *Node, html: []const u8, opts: Frame.parse.FragmentParseOpts, frame: *Frame) !void {
-    frame.domChanged();
-
     // Observers of this subtree get one combined "replace all" mutation
     // record; per-node notification is suppressed for the removals here and
     // for the parser insertions (fragment parsing never notifies).
     const notify = Frame.observers.hasMutationObservers(frame);
     const removed = try self.removeAllChildrenCollecting(notify, frame);
 
-    if (html.len > 0) {
-        try Frame.parse.fragment(frame, self, html, opts);
+    try Frame.parse.fragment(frame, self, html, opts);
+    // Fragment parsing skips the per-child insertion hook.
+    if (self.is(Element.Html.Style)) |style| {
+        style.childrenChanged(frame);
     }
 
     if (notify) {
@@ -1663,8 +1653,6 @@ pub fn setHTML(self: *Node, html: []const u8, opts: Frame.parse.FragmentParseOpt
 }
 
 pub fn replaceAllWithFragment(self: *Node, fragment: *Node, frame: *Frame) !void {
-    frame.domChanged();
-
     const notify = Frame.observers.hasMutationObservers(frame);
     var added: std.ArrayList(*Node) = .empty;
     if (notify) {
@@ -1795,6 +1783,18 @@ pub fn flatTreeParent(self: *Node, frame: *const Frame) ?*Node {
     return self._parent;
 }
 
+/// A shadow host's child that no slot takes, or the fallback content that isn't
+// used. flatTreeParent returns the parent for these, so we can't use that.
+pub fn isOutsideFlatTree(self: *const Node) bool {
+    const parent = self._parent orelse return false;
+    const el = parent.is(Element) orelse return false;
+    if (el._flags.shadow_host) {
+        return self._flags.assigned_slot == false;
+    }
+    const slot = parent.is(Element.Html.Slot) orelse return false;
+    return slot._assigned.items.len > 0;
+}
+
 /// The flat-tree parent element: shadow content inherits from its host, a
 /// slotted node from its slot.
 pub fn flatTreeParentElement(self: *Node, frame: *const Frame) ?*Element {
@@ -1816,6 +1816,34 @@ pub fn flatParent(self: *Node, frame: *const Frame) ?*Node {
         return shadow._host.asNode();
     }
     return parent;
+}
+
+/// The first child in the flat tree: a host's first shadow child, an assigned
+/// slot's first slottable, else the DOM first child.
+pub fn flatFirstChild(self: *Node, frame: *const Frame) ?*Node {
+    if (self.is(Element)) |el| {
+        if (el.hostedShadowRoot(frame)) |shadow| {
+            return shadow.asNode().firstChild();
+        }
+    }
+    if (self.is(Element.Html.Slot)) |slot| {
+        // empty while the slot isn't in a shadow tree
+        if (slot._assigned.items.len > 0) {
+            return slot._assigned.items[0];
+        }
+    }
+    return self.firstChild();
+}
+
+/// The next sibling in the flat tree: a slotted node's next slottable, else
+/// the DOM next sibling.
+pub fn flatNextSibling(self: *Node, frame: *const Frame) ?*Node {
+    if (self.assignedSlot(frame)) |slot| {
+        const assigned = slot._assigned.items;
+        const i = std.mem.indexOfScalar(*Node, assigned, self) orelse return null;
+        return if (i + 1 < assigned.len) assigned[i + 1] else null;
+    }
+    return self.nextSibling();
 }
 
 pub const JsApi = struct {
@@ -1911,8 +1939,8 @@ pub const JsApi = struct {
         return self.getRootNode(opts orelse .{});
     }
     pub const isEqualNode = bridge.function(_isEqualNode, .{});
-    fn _isEqualNode(self: *Node, other: js.Nullable(*Node)) bool {
-        return self.isEqualNode(other.value orelse return false);
+    fn _isEqualNode(self: *Node, other: js.Nullable(*Node), frame: *Frame) bool {
+        return self.isEqualNode(other.value orelse return false, frame);
     }
     pub const lookupNamespaceURI = bridge.function(_lookupNamespaceURI, .{});
     fn _lookupNamespaceURI(self: *Node, prefix: js.Nullable([]const u8), frame: *Frame) ?[]const u8 {
@@ -2018,5 +2046,5 @@ test "Node: text chain slot size" {
     // in existing padding. Debug is larger from the _proto_canary fields.
     const Text = @import("cdata/Text.zig");
     const slot = comptime Factory.chainOffsetOf(Text, Text) + @sizeOf(Text);
-    try testing.expectEqual(if (comptime lp.IS_DEBUG) 104 else 73, slot);
+    try testing.expectEqual(if (comptime lp.IS_DEBUG) 96 else 72, slot);
 }

@@ -48,7 +48,7 @@ state: State,
 frame: *Frame,
 skipped: ?Skipped = null,
 
-pub const Skipped = struct {
+const Skipped = struct {
     allocator: std.mem.Allocator,
     set: *PruneSet,
 };
@@ -204,10 +204,32 @@ fn visibleDisplay(el: *Element, frame: *Frame) ?StyleManager.Display {
     if (d == .none) {
         return null;
     }
+    // Browsers render aria-hidden content, so this diverges from innerText on
+    // purpose: inline text under it is decorative in practice (icon ligatures,
+    // the visual twin of sr-only text). Anything holding a block is real
+    // content, like an app root hidden behind a modal, which is often an
+    // unstyled custom element and so inline itself.
     if (el.getAttributeInterned("aria-hidden")) |v| {
-        if (std.ascii.eqlIgnoreCase(v, "true")) return null;
+        if (std.ascii.eqlIgnoreCase(v, "true") and owner._style_manager.isInlineLevel(el) and !holdsBlock(el, owner)) {
+            return null;
+        }
     }
     return d;
+}
+
+fn holdsBlock(el: *Element, frame: *Frame) bool {
+    const style_manager = &frame._style_manager;
+    var tw = TreeWalker.FlatExcludeSelf.init(el.asNode(), .{ .frame = frame });
+    while (tw.next()) |node| {
+        const child = node.is(Element) orelse continue;
+        const tag = child.getTag();
+        if (tag.isMetadata() or tag == .svg or style_manager.display(child) == .none) {
+            tw.skipChildren();
+        } else if (style_manager.isBlockLevel(child)) {
+            return true;
+        }
+    }
+    return false;
 }
 
 fn isVisibleElement(el: *Element, frame: *Frame) bool {
@@ -418,6 +440,50 @@ pub fn analyzeContent(root: *Node, frame: *Frame) ContentInfo {
         }
     }
     return result;
+}
+
+/// The href of the one `<a href>` holding all of root's visible content.
+pub fn soleHref(root: *Node, frame: *Frame) ?[]const u8 {
+    var found: ?[]const u8 = null;
+    var tw = TreeWalker.FullExcludeSelf.init(root, .{});
+    while (tw.next()) |node| {
+        if (isSignificantText(node)) return null;
+        const el = node.is(Element) orelse continue;
+        if (!isVisibleElement(el, frame)) {
+            tw.skipChildren();
+            continue;
+        }
+        switch (el.getTag()) {
+            .img => return null,
+            .a => if (el.getAttributeInterned("href")) |href| {
+                if (found != null) return null;
+                found = href;
+                tw.skipChildren();
+            },
+            else => {},
+        }
+    }
+    return found;
+}
+
+/// The text a code span writes for root: its visible text, with each image
+/// as its alt.
+pub fn codeText(allocator: std.mem.Allocator, root: *Node, frame: *Frame) ![]const u8 {
+    var aw: std.Io.Writer.Allocating = .init(allocator);
+    var tw = TreeWalker.FullExcludeSelf.init(root, .{});
+    while (tw.next()) |node| {
+        if (node.is(Node.CData.Text)) |text| {
+            try aw.writer.writeAll(text.ownData());
+            continue;
+        }
+        const el = node.is(Element) orelse continue;
+        if (!isVisibleElement(el, frame)) {
+            tw.skipChildren();
+        } else if (el.getTag() == .img) {
+            try aw.writer.writeAll(el.getAttributeInterned("alt") orelse "");
+        }
+    }
+    return aw.written();
 }
 
 const testing = @import("../testing.zig");

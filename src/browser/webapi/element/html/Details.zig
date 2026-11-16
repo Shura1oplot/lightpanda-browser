@@ -31,7 +31,6 @@ const Details = @This();
 
 pub const Proto = HtmlElement;
 
-_pad: bool = false,
 _proto_canary: if (lp.IS_DEBUG) *HtmlElement else void = undefined,
 
 pub fn asElement(self: *Details) *Element {
@@ -42,6 +41,11 @@ pub fn asConstElement(self: *const Details) *const Element {
 }
 pub fn asNode(self: *Details) *Node {
     return self.asElement().asNode();
+}
+
+// A closed <details> renders only its summary.
+pub fn isClosed(self: *Details) bool {
+    return self.getOpen() == false;
 }
 
 pub fn setOpen(self: *Details, open: bool, frame: *Frame) !void {
