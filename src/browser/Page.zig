@@ -19,6 +19,8 @@
 const std = @import("std");
 const lp = @import("lightpanda");
 
+const RecyclingAllocator = @import("../RecyclingAllocator.zig");
+
 const js = @import("js/js.zig");
 
 const Frame = @import("Frame.zig");
@@ -31,6 +33,7 @@ const properties = @import("css/properties.zig");
 
 const Blob = @import("webapi/Blob.zig");
 const FileList = @import("webapi/FileList.zig");
+const StreamConsumer = @import("webapi/net/body_consume.zig").StreamConsumer;
 const Node = @import("webapi/Node.zig");
 const Element = @import("webapi/Element.zig");
 const EventTarget = @import("webapi/EventTarget.zig");
@@ -74,9 +77,24 @@ session: *Session,
 // a cached lookup on Frame 2. We picked the latter.
 dom_version: usize = 0,
 
-// Superset of dom_version that also moves for non-tree state (see
+// Parser inserts don't increment dom_version, but they still need to invalidate
+// live collections, so we count them here, and expose the combined counters as
+// collectionVersion().
+parser_inserts: usize = 0,
+
+// Moves for every change that can alter a selector match or cascaded value,
+// non-tree state included, but not for attribute writes no selector reads
+// nor tree changes whose entries the StyleManager dropped itself (see
 // frame/change.zig); validates the StyleManager memo.
 style_version: usize = 0,
+
+// The next Element._style_slot to hand out.
+next_style_slot: u32 = 1,
+
+// The slots of elements that left their document (see
+// StyleManager.releaseSlot), handed out again before next_style_slot grows:
+// the records are indexed by slot and never shrink.
+free_style_slots: std.ArrayList(u32) = .empty,
 
 // Monotonic creation counter for BroadcastChannels in this Page. A postMessage
 // captures the current value so delivery targets only channels that existed
@@ -99,6 +117,9 @@ factory: Factory,
 // objects allocate out of this.
 _arena: *lp.Arena,
 arena: Allocator,
+
+_recycling: RecyclingAllocator,
+recycling: Allocator,
 
 // Lazily-created per-node state, kept out of the nodes themselves because
 // few nodes ever need it. Keyed by node pointer and held by the Page, not a
@@ -167,9 +188,12 @@ blob_urls: Blob.UrlMap = .empty,
 
 _file_lists: std.ArrayList(*FileList) = .empty,
 
+// Stream bodies still being read by text(), json() and the like.
+_body_reads: std.DoublyLinkedList = .{},
+
 // Identity tracking for the main world. All main-world contexts in this Page
 // share this, ensuring object identity works across same-origin frames.
-identity: js.Identity = .{},
+identity: js.Identity,
 
 // Finalizer callbacks for Zig instances exposed to v8 in this Page. Keyed by
 // Zig instance ptr. The backing FinalizerCallback.Identity structs come from
@@ -261,6 +285,10 @@ replacement: ?*Page = null,
 // after, then frameErrorCallback does.
 destroying: bool = false,
 
+pub fn collectionVersion(self: *const Page) usize {
+    return self.dom_version +% self.parser_inserts;
+}
+
 // The viewport every consumer should read. The runtime override (set via
 // Emulation.setDeviceMetricsOverride) is stored on the Browser so it persists
 // across page navigations; delegate to it here, keeping a single read path for
@@ -285,13 +313,19 @@ pub fn init(self: *Page, session: *Session, frame_id: u32) !void {
     self.* = .{
         .session = session,
         .frame = undefined,
+        .factory = undefined,
+        .recycling = undefined,
         ._arena = arena,
         .arena = arena.allocator(),
-        .factory = Factory.init(self, arena.allocator(), &session.browser.documents),
+        ._recycling = .init(arena.allocator()),
         .globals = .init(session.browser.app.allocator),
+        .identity = .{ .allocator = session.browser.app.allocator },
         .event_listeners = .init(arena.allocator()),
         .log_context = .{ .id = log.nextPageId(), .url = &self.frame.url },
     };
+    errdefer self.identity.deinit();
+    self.recycling = self._recycling.allocator();
+    self.factory = Factory.init(self, arena.allocator(), &session.browser.documents);
     self.queued_navigation = &self.queued_navigation_1;
 
     try Frame.init(&self.frame, frame_id, self, .{});
@@ -377,13 +411,14 @@ pub fn deinit(self: *Page) void {
     }
     self._file_lists = .empty;
 
+    StreamConsumer.releasePending(self);
+
     const session = self.session;
     lp.metrics.js_heap_size_bytes.observe(session.browser.env.isolate.getHeapStatistics().total_physical_size);
     session.browser.reportJsHeap();
     defer session.browser.env.memoryPressureNotification(.moderate);
 
     self.identity.deinit();
-    self.identity = .{};
 
     // Force cleanup all remaining finalized objects.
     {
@@ -587,7 +622,7 @@ fn appendFrameExecutions(frame: *Frame, origin: []const u8, arena: Allocator, li
         }
     }
     for (frame.workers.items) |worker| {
-        const wgs = worker._worker_scope._proto;
+        const wgs = worker._worker_scope.?._proto;
         if (wgs.origin) |wo| {
             if (std.mem.eql(u8, wo, origin)) {
                 try list.append(arena, &wgs.js.execution);

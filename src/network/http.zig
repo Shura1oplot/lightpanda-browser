@@ -193,8 +193,12 @@ pub const StatusText = struct {
         // Like libcurl, accept a tab wherever SP is expected.
         const sp1 = std.mem.findAny(u8, trimmed, " \t") orelse return .{ ._len = 0 };
         const sp2 = std.mem.findAnyPos(u8, trimmed, sp1 + 1, " \t") orelse return .{ ._len = 0 };
-        const phrase = trimmed[sp2 + 1 ..];
+        return .init(trimmed[sp2 + 1 ..]);
+    }
 
+    // A reason phrase given on its own (BiDi's network.provideResponse),
+    // cut to MAX_LEN like one read from a status line.
+    pub fn init(phrase: []const u8) StatusText {
         var len: usize = @min(phrase.len, MAX_LEN);
         if (len < phrase.len) {
             // Don't cut a UTF-8 sequence in half
@@ -1003,6 +1007,7 @@ pub const ErrorReason = enum {
     too_large,
     aborted,
     robots_blocked,
+    robots_unreachable,
     bot_challenge,
     other,
 };
@@ -1030,8 +1035,10 @@ pub fn errorReason(err: anyerror) ErrorReason {
         error.AbortedByCallback,
         error.AbortAuthChallenge,
         error.SyncWaitInterrupted,
+        error.WaitDeadlineExceeded,
         => .aborted,
         error.RobotsBlocked => .robots_blocked,
+        error.RobotsUnreachable => .robots_unreachable,
         error.BotChallenge => .bot_challenge,
         else => .other,
     };

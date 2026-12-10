@@ -94,7 +94,7 @@ help:
 
 # $(ZIG) commands
 # ------------
-.PHONY: build build-v8-snapshot build-dev check-curl-impersonate download-v8 run run-release test test-completion-bash coverage bench data end2end clean
+.PHONY: build build-v8-snapshot build-dev check-curl-impersonate download-v8 run run-release test fmt test-completion-bash coverage bench data end2end clean
 
 check-curl-impersonate:
 	@test -f "$(CURL_IMPERSONATE_ARCHIVE)" || (printf "\033[33mMissing curl-impersonate archive: %s\033[0m\n" "$(CURL_IMPERSONATE_ARCHIVE)"; exit 1)
@@ -148,6 +148,11 @@ run-debug: build-dev
 
 test: check-curl-impersonate
 	TEST_FILTER="$(or $(F),$(TEST_FILTER))" $(ZIG) build $(BUILD_FLAGS) test -freference-trace
+
+## Check formatting
+fmt:
+# Explicit paths: ./ would also walk into the gitignored zig-pkg/
+	$(ZIG) fmt --check build.zig build.zig.zon src orderfile
 
 ## Test the generated Bash completion script (COMPLETION_BASH=/bin/bash)
 test-completion-bash: build-dev

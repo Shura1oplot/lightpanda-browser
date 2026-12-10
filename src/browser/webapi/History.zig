@@ -20,6 +20,7 @@ const std = @import("std");
 
 const js = @import("../js/js.zig");
 const Frame = @import("../Frame.zig");
+const URL = @import("../URL.zig");
 
 const Navigation = @import("navigation/Navigation.zig");
 const PopStateEvent = @import("event/PopStateEvent.zig");
@@ -28,16 +29,24 @@ const History = @This();
 
 const ScrollRestoration = enum { auto, manual };
 
-_frame: *Frame,
+_frame: js.FrameHandle,
 _scroll_restoration: ScrollRestoration = .auto,
 
-pub fn getLength(self: *const History) u32 {
-    const target = self._frame;
+// Like Chrome, a History whose frame was destroyed throws a SecurityError.
+// TODO: Chrome also throws for the History of a document that its frame has
+// navigated away from. Ours is reused with the Window, and acts on the frame's
+// next document.
+fn liveFrame(self: *const History) !*Frame {
+    return self._frame.get() orelse error.SecurityError;
+}
+
+pub fn getLength(self: *const History) !u32 {
+    const target = try self.liveFrame();
     return @intCast(target._session.navigationFor(target)._entries.items.len);
 }
 
 pub fn getState(self: *const History, frame: *Frame) !?js.Value {
-    const target = self._frame;
+    const target = try self.liveFrame();
     if (target._session.navigationFor(target).getCurrentEntry()._state.value) |state| {
         const value = try frame.js.local.?.parseJSON(state);
         return value;
@@ -54,15 +63,30 @@ fn setScrollRestoration(self: *History, str: []const u8) void {
     }
 }
 
+// The URL resolves against the frame's document, not the caller's. Per the
+// pushState/replaceState spec: an unparseable URL, a different origin, or
+// one carrying credentials all throw SecurityError.
+fn resolveHistoryUrl(target: *Frame, url_: ?[]const u8) ![:0]const u8 {
+    const arena = target._session.arena;
+    const url = url_ orelse {
+        return arena.dupeSentinel(u8, target.url, 0);
+    };
+
+    const resolved = URL.resolve(arena.allocator(), target.url, url, .{}) catch |err| switch (err) {
+        error.TypeError => return error.SecurityError,
+        else => return err,
+    };
+    if (!URL.isSameOrigin(resolved, target.url) or URL.getUsername(resolved).len > 0 or URL.getPassword(resolved).len > 0) {
+        return error.SecurityError;
+    }
+    return resolved;
+}
+
 pub fn pushState(self: *History, state: js.Value, _: ?[]const u8, _url: ?[]const u8) !void {
-    // The URL resolves against this history's document, not the caller's.
-    const target = self._frame;
+    const target = try self.liveFrame();
     const session = target._session;
     const arena = session.arena;
-    const url = if (_url) |u|
-        try @import("../URL.zig").resolve(arena.allocator(), target.url, u, .{})
-    else
-        try arena.dupeSentinel(u8, target.url, 0);
+    const url = try resolveHistoryUrl(target, _url);
 
     const json = try Navigation.serializeState(state, arena.allocator());
 
@@ -87,19 +111,15 @@ pub fn pushState(self: *History, state: js.Value, _: ?[]const u8, _url: ?[]const
     });
 
     if (result == .fired) {
-        try navigation.commitSameDocument(result.fired, target);
+        try navigation.commitSameDocument(result.fired.signal, target);
     }
 }
 
 fn replaceState(self: *History, state: js.Value, _: ?[]const u8, _url: ?[]const u8) !void {
-    // The URL resolves against this history's document, not the caller's.
-    const target = self._frame;
+    const target = try self.liveFrame();
     const session = target._session;
     const arena = session.arena;
-    const url = if (_url) |u|
-        try @import("../URL.zig").resolve(arena.allocator(), target.url, u, .{})
-    else
-        try arena.dupeSentinel(u8, target.url, 0);
+    const url = try resolveHistoryUrl(target, _url);
 
     const json = try Navigation.serializeState(state, arena.allocator());
 
@@ -124,7 +144,7 @@ fn replaceState(self: *History, state: js.Value, _: ?[]const u8, _url: ?[]const 
     });
 
     if (result == .fired) {
-        try navigation.commitSameDocument(result.fired, target);
+        try navigation.commitSameDocument(result.fired.signal, target);
     }
 }
 
@@ -171,7 +191,7 @@ pub fn firePopState(frame: *Frame, state: ?[]const u8) !void {
     }
 }
 
-// Traversals still act on the injected frame, not self._frame.
+// Traversals still act on the injected frame, not this History's.
 pub fn back(_: *History, frame: *Frame) !void {
     try goInner(-1, frame);
 }

@@ -23,11 +23,14 @@ const js = @import("../js/js.zig");
 const Page = @import("../Page.zig");
 const Frame = @import("../Frame.zig");
 const Factory = @import("../Factory.zig");
+const reflect = @import("../reflect.zig");
 const EventManager = @import("../EventManager.zig");
 
 const Node = @import("Node.zig");
 const Event = @import("Event.zig");
 const Screen = @import("Screen.zig");
+const OffscreenCanvas = @import("canvas/OffscreenCanvas.zig");
+const Clipboard = @import("Clipboard.zig");
 const Worker = @import("Worker.zig");
 const Window = @import("Window.zig");
 const FileReader = @import("FileReader.zig");
@@ -91,6 +94,7 @@ pub const Type = enum(u8) {
     audio_node,
     base_audio_context,
     broadcast_channel,
+    clipboard,
     cookie_store,
     event_source,
     file_reader,
@@ -106,6 +110,7 @@ pub const Type = enum(u8) {
     navigation_history_entry,
     node,
     notification,
+    offscreen_canvas,
     payment_request,
     payment_response,
     performance,
@@ -140,6 +145,7 @@ pub fn Subtype(comptime tag: Type) type {
         .audio_node => AudioNode,
         .base_audio_context => BaseAudioContext,
         .broadcast_channel => BroadcastChannel,
+        .clipboard => Clipboard,
         .cookie_store => CookieStore,
         .event_source => EventSource,
         .file_reader => FileReader,
@@ -155,6 +161,7 @@ pub fn Subtype(comptime tag: Type) type {
         .navigation_history_entry => NavigationHistoryEntry,
         .node => Node,
         .notification => Notification,
+        .offscreen_canvas => OffscreenCanvas,
         .payment_request => PaymentRequest,
         .payment_response => PaymentResponse,
         .performance => Performance,
@@ -180,8 +187,9 @@ pub fn Subtype(comptime tag: Type) type {
 }
 
 pub fn subtype(self: *const EventTarget, comptime T: type) *T {
-    const offset = comptime Factory.chainOffsetOf(T, T) - Factory.chainOffsetOf(T, EventTarget);
-    const sub: *T = @ptrFromInt(@intFromPtr(self) + offset);
+    // Wrapping: a Node embeds its EventTarget, so it starts before it.
+    const offset = comptime Factory.chainOffsetOf(T, T) -% Factory.chainOffsetOf(T, EventTarget);
+    const sub: *T = @ptrFromInt(@intFromPtr(self) +% offset);
     if (comptime lp.IS_DEBUG) {
         // This pointer dance only works because the factory allocates the chain
         // in a contiguous block of memory. In debug, we assert this holds via
@@ -189,6 +197,27 @@ pub fn subtype(self: *const EventTarget, comptime T: type) *T {
         std.debug.assert(Factory.protoOf(sub) == self);
     }
     return sub;
+}
+
+// Takes the reference a JS wrapper of this target would (see
+// reflect.refMostSpecific), so the target outlives its wrapper. Returns false
+// for nodes and windows, which live as long as their frame, and for types
+// that aren't reference-counted. Not named acquireRef: Local.findFinalizerType
+// would make EventTarget the finalizer type of every target.
+pub fn retain(self: *EventTarget, page: *Page) bool {
+    return self.refMostSpecific(.acquire, page);
+}
+
+// Undoes a retain that returned true.
+pub fn releaseRetained(self: *EventTarget, page: *Page) void {
+    _ = self.refMostSpecific(.release, page);
+}
+
+fn refMostSpecific(self: *EventTarget, comptime op: reflect.RefOp, page: *Page) bool {
+    return switch (self._type) {
+        .generic, .node, .window => false,
+        inline else => |tag| reflect.refMostSpecific(self.subtype(Subtype(tag)), op, page),
+    };
 }
 
 // Returns the target as a more specific type, or null if it isn't a `T`.
@@ -232,7 +261,7 @@ pub fn dispatchEvent(self: *EventTarget, event: *Event, exec: *js.Execution) !bo
                 .node => self.subtype(Node).ownerFrame(caller) orelse caller,
                 .window => blk: {
                     const window = self.subtype(Window);
-                    break :blk if (window._closed) caller else window._frame;
+                    break :blk if (window._closed) caller else window._frame.get() orelse caller;
                 },
                 else => caller,
             };
@@ -425,11 +454,13 @@ pub fn format(self: *EventTarget, writer: *std.Io.Writer) !void {
         .font_face_set => writer.writeAll("<FontFaceSet>"),
         .websocket => writer.writeAll("<WebSocket>"),
         .event_source => writer.writeAll("<EventSource>"),
+        .clipboard => writer.writeAll("<Clipboard>"),
         .cookie_store => writer.writeAll("<CookieStore>"),
         .idb_request => writer.writeAll("<IDBRequest>"),
         .idb_database => writer.writeAll("<IDBDatabase>"),
         .idb_transaction => writer.writeAll("<IDBTransaction>"),
         .notification => writer.writeAll("<Notification>"),
+        .offscreen_canvas => writer.writeAll("<OffscreenCanvas>"),
         .payment_request => writer.writeAll("<PaymentRequest>"),
         .payment_response => writer.writeAll("<PaymentResponse>"),
         .permission_status => writer.writeAll("<PermissionStatus>"),
@@ -446,6 +477,7 @@ pub fn toString(self: *EventTarget) []const u8 {
         .audio_node => return self.subtype(AudioNode).toString(),
         .base_audio_context => return "[object BaseAudioContext]",
         .broadcast_channel => return "[object BroadcastChannel]",
+        .clipboard => return "[object Clipboard]",
         .cookie_store => return "[object CookieStore]",
         .event_source => return "[object EventSource]",
         .file_reader => return "[object FileReader]",
@@ -461,6 +493,7 @@ pub fn toString(self: *EventTarget) []const u8 {
         .navigation_history_entry => return "[object NavigationHistoryEntry]",
         .node => return "[object Node]",
         .notification => return "[object Notification]",
+        .offscreen_canvas => return "[object OffscreenCanvas]",
         .payment_request => return "[object PaymentRequest]",
         .payment_response => return "[object PaymentResponse]",
         .performance => return "[object Performance]",

@@ -84,6 +84,15 @@ handles: http.Handles,
 // with App.watchdog by Browser.init.
 heartbeat: Watchdog.Heartbeat = .{},
 
+// Absolute `.boot` millisecond deadline bounding any in-flight synchronous
+// fetch (parser-blocking script/stylesheet, sync XHR, worker import) on this
+// client, or null when no enclosing wait bounds them. A navigation waiter
+// (Runner._wait, the script Runtime's driveAsync) sets it before each tick so
+// a hung subresource can't stretch the wait past the caller's timeout: those
+// sync fetches spin inside `submitSync` on the same stack as the tick, and
+// without this bound they only end at curl's per-request wall clock.
+wait_deadline_ms: ?u64 = null,
+
 // Use to generate the next request ID
 next_request_id: u32 = 0,
 
@@ -803,7 +812,20 @@ pub fn tickSync(self: *Client, timeout_ms: u32) !void {
     if (self.hasPendingTeardown()) {
         return error.SyncWaitInterrupted;
     }
-    _ = try self._tick(timeout_ms, .sync_wait);
+
+    var remaining = timeout_ms;
+    if (self.wait_deadline_ms) |deadline| {
+        // A sync wait runs inside the waiter's tick (parser-blocking fetch,
+        // preload, import), so the waiter can't enforce its own timeout until
+        // we return: stop at its deadline.
+        const now = lp.datetime.milliTimestamp(.boot);
+        remaining = @intCast(deadline -| now);
+        if (remaining == 0) {
+            return error.WaitDeadlineExceeded;
+        }
+        remaining = @min(timeout_ms, remaining);
+    }
+    _ = try self._tick(remaining, .sync_wait);
 }
 
 fn hasPendingTeardown(self: *Client) bool {
@@ -891,6 +913,12 @@ fn clampToDelayed(self: *const Client, timeout_ms: u32) u32 {
         return 0;
     }
     return @intCast(@min(timeout_ms, transfer._run_at - now));
+}
+
+/// Bounds every in-flight synchronous fetch until cleared. Called by a
+/// navigation waiter before each of its ticks; null ends the bound.
+pub fn setWaitDeadline(self: *Client, deadline_ms: ?u64) void {
+    self.wait_deadline_ms = deadline_ms;
 }
 
 // Deliver completed response. This is the ONLY place user callbacks run,
@@ -1176,6 +1204,10 @@ fn pipeline(self: *Client, transfer: *Transfer, from: SubmitFrom) !void {
                         lp.metrics.robots_access.incr(.deny);
                         return transfer.failAsync(error.RobotsBlocked);
                     },
+                    .robots_unreachable => {
+                        lp.metrics.robots_access.incr(.deny);
+                        return transfer.failAsync(error.RobotsUnreachable);
+                    },
                     .pending => return,
                 }
             }
@@ -1435,6 +1467,11 @@ fn cacheRevalidated(self: *Client, transfer: *Transfer) !bool {
 
 fn serveCached(self: *Client, transfer: *Transfer, cached: Cache.CachedResponse, cache_state: ResourceTiming.CacheState) !void {
     transfer.setCachedResponse(cached, cache_state);
+
+    CorsGate.validateIfNeeded(transfer) catch |err| {
+        return transfer.failAsync(err);
+    };
+
     if (self.interceptResponse(transfer, .cached)) {
         return;
     }
@@ -1724,12 +1761,13 @@ fn drainInbox(self: *Client, mode: DrainMode) !void {
 }
 
 // Predicate for Inbox.popIf during sync_wait drains. Always allows
-// ping/close/disconnect (control frames must be observed). CDP data
-// messages are filtered: only the four Fetch interception methods
-// are safe to dispatch from inside a JS callback (they mutate
-// transfer state via the interception gate; they don't touch page /
-// session / V8 state). The check is exact on the parsed `method`
-// field — no substring matching against raw JSON.
+// ping/close/disconnect (control frames must be observed). CDP and BiDi
+// data messages are filtered: only the Fetch interception methods, and
+// BiDi's network.continueRequest / failRequest / provideResponse, are safe to
+// dispatch from inside a JS callback (they mutate transfer state via the
+// interception gate; they don't touch page / session / V8 state). The
+// check is exact on the parsed `method` field — no substring matching
+// against raw JSON.
 //
 // Every method listed here must be safe to dispatch with
 // JS on the stack — meaning it must NO reach any other code
@@ -1739,9 +1777,9 @@ fn allowDuringSyncWait(msg: *Inbox.Message) bool {
     return switch (msg.payload) {
         .ping, .close, .disconnect, .quit, .link => true,
         .cdp => |c| isFetchInterceptionMethod(c.input.method),
-        // BiDi has no request interception yet, so nothing it can send is
-        // safe to dispatch from inside a JS callback.
-        .bidi, .bidi_http => false,
+        .bidi => |b| isBidiInterceptionMethod(if (b.input) |input| input.method else null),
+        // HTTP WebDriver has no request interception.
+        .bidi_http => false,
     };
 }
 
@@ -1761,6 +1799,14 @@ fn isFetchInterceptionMethod(method: []const u8) bool {
         std.mem.eql(u8, method, "Fetch.continueWithAuth");
 }
 
+// The BiDi network commands that release a blocked request.
+fn isBidiInterceptionMethod(method_: ?[]const u8) bool {
+    const method = method_ orelse return false;
+    return std.mem.eql(u8, method, "network.continueRequest") or
+        std.mem.eql(u8, method, "network.failRequest") or
+        std.mem.eql(u8, method, "network.provideResponse");
+}
+
 // True for inbox messages that mean "this page/connection is going away".
 // syncRequest uses this to bail out of a blocking-script wait promptly
 // rather than holding the worker for the per-request timeout while a
@@ -1768,12 +1814,22 @@ fn isFetchInterceptionMethod(method: []const u8) bool {
 fn isSyncWaitInterrupt(msg: *Inbox.Message) bool {
     return switch (msg.payload) {
         .close, .disconnect, .quit => true,
-        .ping, .link, .bidi_http => false,
+        .ping, .link => false,
         .cdp => |c| isTeardownMethod(c.input.method),
-        // Frames aren't parsed on the Network thread for BiDi, so we
-        // can't spot a teardown command without re-parsing here.
-        .bidi => false,
+        .bidi => |b| isBidiTeardownMethod(if (b.input) |input| input.method else null),
+        // DELETE /session arrives as .quit.
+        .bidi_http => |command| command == .close_window,
     };
+}
+
+// The BiDi commands that close the page: a sync wait (which a BiDi
+// intercept can block) must not hold them for the whole request timeout.
+fn isBidiTeardownMethod(method_: ?[]const u8) bool {
+    const method = method_ orelse return false;
+    return std.mem.eql(u8, method, "browsingContext.close") or
+        std.mem.eql(u8, method, "session.end") or
+        std.mem.eql(u8, method, "browser.close") or
+        std.mem.eql(u8, method, "browser.removeUserContext");
 }
 
 fn isTeardownMethod(method: []const u8) bool {
@@ -1833,10 +1889,7 @@ fn processMessages(self: *Client) !bool {
 }
 
 fn enforceCorsResponse(self: *Client, msg: http.Handles.MultiMessage, transfer: *Transfer) bool {
-    if (!(transfer._cors_cross_origin and transfer.req.request_mode == .cors)) {
-        return false;
-    }
-    CorsGate.validateResponse(transfer) catch |err| {
+    CorsGate.validateIfNeeded(transfer) catch |err| {
         self.removeConn(msg.conn);
         transfer._conn = null;
         transfer.failAsync(err);
@@ -1937,9 +1990,15 @@ fn processOneMessage(self: *Client, msg: http.Handles.MultiMessage, transfer: *T
     // this is a normal end-of-body (the connection closure signals the end
     // of the response per HTTP/1.1 when there is no Content-Length).
     // We must check this before endTransfer, which may reset the easy handle.
+    // A body framed by Content-Length or chunked encoding has its own end,
+    // so a connection lost before that end is a truncated response.
     const is_conn_close_recv = blk: {
         const err = effective_err orelse break :blk false;
         if (err != error.RecvError) break :blk false;
+        if (msg.conn.getResponseHeader("content-length", 0) != null) break :blk false;
+        if (msg.conn.getResponseHeader("transfer-encoding", 0)) |te| {
+            if (std.ascii.findIgnoreCase(te.value, "chunked") != null) break :blk false;
+        }
         const hdr = msg.conn.getResponseHeader("connection", 0) orelse break :blk true;
         break :blk std.ascii.eqlIgnoreCase(hdr.value, "close");
     };
@@ -2320,7 +2379,7 @@ pub const Request = struct {
     }
 };
 
-const SyncResponse = struct {
+pub const SyncResponse = struct {
     status: u16,
     body: Body,
     status_text: http.StatusText,
@@ -2379,11 +2438,9 @@ pub fn cancelAuthChallenge(self: *Client, transfer: *Transfer) !void {
         }
     }
 
-    if (transfer._cors_cross_origin and transfer.req.request_mode == .cors) {
-        CorsGate.validateResponse(transfer) catch |err| {
-            return transfer.failAsync(err);
-        };
-    }
+    CorsGate.validateIfNeeded(transfer) catch |err| {
+        return transfer.failAsync(err);
+    };
 
     if (self.interceptResponse(transfer, .final)) {
         return;
@@ -2705,7 +2762,8 @@ pub const Transfer = struct {
     _redirect_count: u8 = 0,
 
     // Fetch.continueRequest header overrides apply to a single network hop. We
-    // need to restore (and hence capture) the original headers.
+    // need to restore (and hence capture) the original headers. CorsGate also
+    // uses them for the preflight.
     _intercept_original_headers: ?[]const RequestHeader = null,
 
     // Fetch.continueRequest's interceptResponse override.
@@ -3013,6 +3071,15 @@ pub const Transfer = struct {
             return error.SyncWaitInterrupted;
         }
 
+        // An enclosing navigation wait has already run past its deadline: don't
+        // even start this fetch, the waiter must settle now.
+        if (client.wait_deadline_ms) |deadline| {
+            if (lp.datetime.milliTimestamp(.boot) >= deadline) {
+                self.deinit();
+                return error.WaitDeadlineExceeded;
+            }
+        }
+
         var sync_ctx = SyncContext{ .client = client, .body = .init(client.allocator), .options = opts };
         errdefer {
             sync_ctx.body.deinit();
@@ -3305,6 +3372,23 @@ pub const Transfer = struct {
         try aw.writer.writeByte(0);
         const written = aw.written();
         return written.ptr[0 .. written.len - 1 :0];
+    }
+
+    // Calls `f` with each cookie getCookieString puts in the Cookie header.
+    pub fn forEachCookie(
+        self: *Transfer,
+        ctx: anytype,
+        comptime f: fn (@TypeOf(ctx), *const Cookie) anyerror!void,
+    ) !void {
+        const req = &self.req;
+        if (!req.credentialsAllowed()) return;
+
+        const jar = self.cookie_jar orelse return;
+        try jar.forEachForRequest(req.url, .{
+            .is_http = true,
+            .origin_url = self.cookie_origin,
+            .kind = self.requestKind(),
+        }, ctx, f);
     }
 
     // Mirrors the transfer to whoever the owner reports to (CDP). A request
@@ -4219,7 +4303,7 @@ pub const Transfer = struct {
         }
     }
 
-    const RequestHeader = struct {
+    pub const RequestHeader = struct {
         name: []const u8,
         value: []const u8,
         source: HeaderSource = .user_agent,
@@ -4369,6 +4453,17 @@ pub const Transfer = struct {
         for (headers) |hdr| {
             try self.setHeader(hdr.name, hdr.value, .{ .source = .cdp });
         }
+    }
+
+    // BiDi network.continueRequest with cookies and no headers: replaces the
+    // one header and keeps the others with their sources, as an author header
+    // is what makes a CORS preflight. Puts the request's headers back if it's
+    // redirected, as replaceRequestHeaders does.
+    pub fn replaceRequestHeader(self: *Transfer, name: []const u8, value: []const u8) !void {
+        if (self._intercept_original_headers == null) {
+            self._intercept_original_headers = try self.arena.allocator().dupe(RequestHeader, self.req_headers.items);
+        }
+        try self.setHeader(name, value, .{ .source = .cdp });
     }
 
     fn restoreInterceptHeaders(self: *Transfer) void {
@@ -4925,7 +5020,7 @@ pub const Body = struct {
         return self._list.items;
     }
 
-    fn dupe(allocator: Allocator, bytes: []const u8) !Body {
+    pub fn dupe(allocator: Allocator, bytes: []const u8) !Body {
         return .fromOwnedSlice(allocator, try allocator.dupe(u8, bytes));
     }
 
@@ -5220,6 +5315,36 @@ test "HttpClient: allowDuringSyncWait denies non-Fetch CDP methods" {
     }
 }
 
+test "HttpClient: allowDuringSyncWait allows only the BiDi interception methods" {
+    const test_arena = try testing.test_app.arena_pool.acquire(.tiny, "HttpClient test");
+    defer test_arena.release();
+
+    var raw_buf: [16]u8 = undefined;
+
+    const cases = [_]struct { ?[]const u8, bool }{
+        .{ "network.continueRequest", true },
+        .{ "network.failRequest", true },
+        .{ "network.provideResponse", true },
+        .{ "network.addIntercept", false },
+        .{ "script.evaluate", false },
+        .{ null, false },
+    };
+    inline for (cases) |case| {
+        var msg = Inbox.Message{
+            .arena = test_arena,
+            .payload = .{ .bidi = .{ .raw = &raw_buf, .input = .{ .id = 1, .method = case[0] } } },
+        };
+        try testing.expectEqual(case[1], allowDuringSyncWait(&msg));
+    }
+
+    // A frame that isn't valid JSON.
+    var msg = Inbox.Message{
+        .arena = test_arena,
+        .payload = .{ .bidi = .{ .raw = &raw_buf, .input = null } },
+    };
+    try testing.expectEqual(false, allowDuringSyncWait(&msg));
+}
+
 test "HttpClient: isSyncWaitInterrupt matches teardown methods, close and disconnect" {
     const test_arena = try testing.test_app.arena_pool.acquire(.tiny, "HttpClient test");
     defer test_arena.release();
@@ -5246,6 +5371,44 @@ test "HttpClient: isSyncWaitInterrupt matches teardown methods, close and discon
 
     var disconnect_msg = Inbox.Message{ .arena = test_arena, .payload = .{ .disconnect = null } };
     try testing.expect(isSyncWaitInterrupt(&disconnect_msg));
+}
+
+test "HttpClient: isSyncWaitInterrupt matches BiDi teardown commands" {
+    const test_arena = try testing.test_app.arena_pool.acquire(.tiny, "HttpClient test");
+    defer test_arena.release();
+
+    var raw_buf: [16]u8 = undefined;
+
+    const cases = [_]struct { ?[]const u8, bool }{
+        .{ "browsingContext.close", true },
+        .{ "session.end", true },
+        .{ "browser.close", true },
+        .{ "browser.removeUserContext", true },
+        .{ "browsingContext.navigate", false },
+        .{ "network.continueRequest", false },
+        .{ "session.subscribe", false },
+        .{ null, false },
+    };
+    inline for (cases) |case| {
+        var msg = Inbox.Message{
+            .arena = test_arena,
+            .payload = .{ .bidi = .{ .raw = &raw_buf, .input = .{ .id = 1, .method = case[0] } } },
+        };
+        try testing.expectEqual(case[1], isSyncWaitInterrupt(&msg));
+    }
+
+    // A frame that isn't valid JSON.
+    var invalid = Inbox.Message{
+        .arena = test_arena,
+        .payload = .{ .bidi = .{ .raw = &raw_buf, .input = null } },
+    };
+    try testing.expectEqual(false, isSyncWaitInterrupt(&invalid));
+
+    // HTTP WebDriver: closing the window does, other commands don't.
+    var close_window = Inbox.Message{ .arena = test_arena, .payload = .{ .bidi_http = .close_window } };
+    try testing.expectEqual(true, isSyncWaitInterrupt(&close_window));
+    var get_title = Inbox.Message{ .arena = test_arena, .payload = .{ .bidi_http = .get_title } };
+    try testing.expectEqual(false, isSyncWaitInterrupt(&get_title));
 }
 
 test "HttpClient: isSyncWaitInterrupt ignores ping and non-teardown CDP methods" {
@@ -7018,6 +7181,18 @@ test "HttpClient: privatecache caches Set-Cookie responses" {
 
         try testing.htmlRunner("net/cache_set_cookie_" ++ mode[1] ++ ".html", .{});
     }
+}
+
+test "HttpClient: a cors-mode fetch is blocked even when the response is a cache hit" {
+    const client = &testing.test_browser.http_client;
+    const previous = client.cache;
+    defer client.cache = previous;
+
+    var cache: Cache = .{ .kind = .{ .sqlite = try @import("cache/SqliteCache.zig").init(testing.allocator, .memory, 0) } };
+    defer cache.deinit();
+    client.cache = &cache;
+
+    try testing.htmlRunner("net/cache_cors.html", .{});
 }
 
 test "HttpClient: a Range request and a URL with userinfo skip the cache" {

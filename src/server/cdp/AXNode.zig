@@ -880,13 +880,23 @@ pub const Writer = struct {
             },
             .textarea => blk: {
                 const textarea = el.as(DOMNode.Element.Html.TextArea);
-                const val = textarea.getValue();
+                const val = try textarea.getValue(self.frame.local_arena);
                 if (val.len == 0) break :blk null;
                 break :blk val;
             },
             .select => blk: {
                 const select = el.as(DOMNode.Element.Html.Select);
-                const val = select.getValue(self.frame);
+                if (!select.isMenuList()) break :blk null;
+                const option = select.selectedOption() orelse break :blk null;
+                const option_el = option.asElement();
+                // A menu displays the live option's label, independently of
+                // the value submitted with the form.
+                const val = option_el.getAttributeInterned("aria-label") orelse label: {
+                    if (option_el.getAttributeSafe(comptime .wrap("label"))) |label| {
+                        if (label.len > 0) break :label std.mem.trim(u8, label, &std.ascii.whitespace);
+                    }
+                    break :label option.getText(self.frame);
+                };
                 if (val.len == 0) break :blk null;
                 break :blk val;
             },
@@ -1163,6 +1173,15 @@ pub fn getName(self: AXNode, frame: *Frame, allocator: std.mem.Allocator, labels
     var aw: std.Io.Writer.Allocating = .init(allocator);
     defer aw.deinit();
 
+    const name = try self.writeNameInto(&aw, frame, labels) orelse return null;
+    return try allocator.dupe(u8, name);
+}
+
+/// Write the name into `aw` and return the value as a slice into `aw`, which
+/// is only valid until the next write
+pub fn writeNameInto(self: AXNode, aw: *std.Io.Writer.Allocating, frame: *Frame, labels: *Label.LabelByForIndex) !?[]const u8 {
+    const start = aw.written().len;
+
     // writeName expects a std.json.Stringify instance.
     const TextCaptureWriter = struct {
         aw: *std.Io.Writer.Allocating,
@@ -1184,14 +1203,13 @@ pub fn getName(self: AXNode, frame: *Frame, allocator: std.mem.Allocator, labels
         pub fn endWriteRaw(_: @This()) void {}
     };
 
-    const w: TextCaptureWriter = .{ .aw = &aw, .writer = &aw.writer };
+    const w: TextCaptureWriter = .{ .aw = aw, .writer = &aw.writer };
 
     const source = try self.writeName(null, w, frame, labels);
     if (source != null) {
         // Remove literal quotes inserted by writeString.
-        var raw_text = std.mem.trim(u8, aw.written(), "\"");
-        raw_text = std.mem.trim(u8, raw_text, &std.ascii.whitespace);
-        return try allocator.dupe(u8, raw_text);
+        const raw_text = std.mem.trim(u8, aw.written()[start..], "\"");
+        return std.mem.trim(u8, raw_text, &std.ascii.whitespace);
     }
 
     return null;
@@ -1219,7 +1237,7 @@ fn writeName(
         .cdata => {
             const cd = node.subtype(DOMNode.CData);
             switch (cd._type) {
-                .text => {
+                .text, .cdata_section => {
                     try writeString(cd._data.str(), w);
                     return .contents;
                 },
@@ -1358,7 +1376,7 @@ fn writeAccessibleNameFallback(node: *DOMNode, writer: *std.Io.Writer, frame: *c
         switch (child._type) {
             .cdata => {
                 const cd = child.subtype(DOMNode.CData);
-                if (cd._type == .text) {
+                if (cd.is(DOMNode.CData.Text) != null) {
                     const content = std.mem.trim(u8, cd._data.str(), &std.ascii.whitespace);
                     if (content.len > 0) {
                         try writer.writeAll(content);
@@ -1644,7 +1662,7 @@ fn hiddenState(node: *DOMNode, frame: *Frame) Hidden {
 /// owns it.
 fn hidesSubtree(node: *DOMNode) bool {
     const elt = node.is(DOMNode.Element) orelse return false;
-    return isAriaHidden(elt) or hasInertAttribute(elt);
+    return isAriaHidden(elt) or elt.hasInertAttribute();
 }
 
 /// Like Chrome, aria-hidden doesn't apply to <html>, <body> or <option>.
@@ -1655,11 +1673,6 @@ fn isAriaHidden(elt: *DOMNode.Element) bool {
     }
     const aria_hidden = elt.getAttributeInterned("aria-hidden") orelse "";
     return std.ascii.eqlIgnoreCase(aria_hidden, "true");
-}
-
-/// Like `Node.isInert`, only HTML elements take the attribute.
-fn hasInertAttribute(elt: *DOMNode.Element) bool {
-    return elt._namespace == .html and elt.hasAttributeSafe(comptime .wrap("inert"));
 }
 
 /// Chrome's ignored reason for a node outside the AX tree. aria-hidden on the
@@ -1674,7 +1687,7 @@ fn outOfTreeReason(node: *DOMNode, frame: *Frame) []const u8 {
         if (aria_hidden == null and isAriaHidden(elt)) {
             aria_hidden = if (n == node) "ariaHiddenElement" else "ariaHiddenSubtree";
         }
-        if (hasInertAttribute(elt)) {
+        if (elt.hasInertAttribute()) {
             outermost = "inertElement";
         } else if (elt.ownerFrame(frame)) |owner| {
             if (owner._style_manager.hasDisplayNone(elt)) outermost = "notRendered";
